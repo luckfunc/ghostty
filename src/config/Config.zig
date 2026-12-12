@@ -923,6 +923,35 @@ palette: Palette = .{},
 /// behavior around edge cases is possible.
 @"cursor-click-to-move": bool = true,
 
+/// Enables native GPU-accelerated smooth cursor interpolation driven at the
+/// display refresh rate (up to 120Hz via CVDisplayLink on macOS).
+///
+/// Unlike stateless post-process shaders, native smooth cursor interpolation
+/// maintains continuous physics state across rapid keystrokes, smoothly morphs
+/// cursor geometry (e.g. `block` <-> `bar` in modal editors and 1-cell <->
+/// 2-cell wide characters), and immediately stops display-link wakeups once
+/// settled for 0% idle CPU usage.
+///
+/// Automatically yields to `custom-shader` if custom post-process shaders are
+/// configured.
+@"cursor-smooth": bool = true,
+
+/// Exponential damping stiffness (lambda, in 1/s) for native smooth cursor
+/// motion when `cursor-smooth` is enabled. Higher values feel snappier and
+/// settle faster; lower values glide more softly. Clamped to `[5.0, 120.0]`.
+@"cursor-smooth-speed": f32 = 30.0,
+
+/// Optional soft motion trail intensity for native smooth cursor rendering,
+/// from `0.0` (pure crisp rigid glide with zero smear, like VS Code) to `1.0`
+/// (visible subtle afterglow trail). Clamped to `[0.0, 1.0]`.
+@"cursor-smooth-trail": f32 = 0.0,
+
+/// Corner radius in physical pixels for the analytical SDF native cursor
+/// pipeline when `cursor-smooth` is enabled. Set to `0` for sharp rectangular
+/// edges. Automatically clamped to half of the cursor's smallest dimension so
+/// thin bar cursors render with crisp pill caps. Clamped to `[0.0, 10.0]`.
+@"cursor-corner-radius": f32 = 1.5,
+
 /// Hide the mouse immediately when typing. The mouse becomes visible again
 /// when the mouse is used (button, movement, etc.). Platform-specific behavior
 /// may dictate other scenarios where the mouse is shown. For example on macOS,

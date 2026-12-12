@@ -847,3 +847,88 @@ fragment float4 image_fragment(
   return rgba;
 }
 
+//-------------------------------------------------------------------
+// Native Analytical SDF Cursor Shader
+//-------------------------------------------------------------------
+#pragma mark - Cursor Shader
+
+struct CursorVertexIn {
+  // Pixel rectangle in terminal grid space: (x, y, width, height).
+  float4 rect [[attribute(0)]];
+
+  // Shape parameters: (corner_radius_px, border_px, style_id, reserved).
+  // style_id: 0 = block, 1 = bar, 2 = underline, 3 = block_hollow.
+  float4 params [[attribute(1)]];
+
+  // Non-premultiplied RGBA color.
+  uchar4 color [[attribute(2)]];
+};
+
+struct CursorVertexOut {
+  float4 position [[position]];
+  float2 local_pos;
+  float2 half_size [[flat]];
+  float4 params [[flat]];
+  float4 color [[flat]];
+};
+
+static inline float sdf_rounded_box(float2 p, float2 b, float r) {
+  float2 q = abs(p) - b + r;
+  return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+vertex CursorVertexOut cursor_vertex(
+  uint vid [[vertex_id]],
+  CursorVertexIn in [[stage_in]],
+  constant Uniforms& uniforms [[buffer(1)]]
+) {
+  float2 corner;
+  corner.x = float(vid == 1 || vid == 3);
+  corner.y = float(vid == 2 || vid == 3);
+
+  float2 size = max(in.rect.zw, float2(0.0f));
+  float aa_pad = 1.5f;
+  float2 pos = in.rect.xy - aa_pad + (size + 2.0f * aa_pad) * corner;
+  float2 center = in.rect.xy + size * 0.5f;
+
+  CursorVertexOut out;
+  out.position =
+      uniforms.projection_matrix * float4(pos.x, pos.y, 0.0f, 1.0f);
+  out.local_pos = pos - center;
+  out.half_size = size * 0.5f;
+  out.params = in.params;
+  out.color = load_color(
+    in.color,
+    uniforms.use_display_p3,
+    uniforms.use_linear_blending
+  );
+  return out;
+}
+
+fragment float4 cursor_fragment(
+  CursorVertexOut in [[stage_in]]
+) {
+  float2 hs = in.half_size;
+  if (hs.x <= 0.0f || hs.y <= 0.0f) {
+    return float4(0.0f);
+  }
+
+  float radius = clamp(in.params.x, 0.0f, min(hs.x, hs.y));
+  float outer = sdf_rounded_box(in.local_pos, hs, radius);
+  float dist = outer;
+
+  // Hollow block cursor (style_id == 3).
+  if (in.params.z > 2.5f) {
+    float border = max(1.0f, in.params.y);
+    float2 inner_hs = max(hs - border, float2(0.0f));
+    float inner_r = max(0.0f, radius - border);
+    float inner = sdf_rounded_box(in.local_pos, inner_hs, inner_r);
+    dist = max(outer, -inner);
+  }
+
+  // Analytical 1px sub-pixel anti-aliasing. At integer-aligned edges with
+  // radius == 0 this yields 1.0 inside and 0.0 outside with zero blur.
+  float coverage = 1.0f - smoothstep(-0.5f, 0.5f, dist);
+  return in.color * coverage;
+}
+

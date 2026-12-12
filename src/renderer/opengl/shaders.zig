@@ -40,6 +40,13 @@ const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } =
             .step_fn = .per_instance,
             .blending_enabled = true,
         } },
+        .{ "cursor", .{
+            .vertex_attributes = Cursor,
+            .vertex_fn = loadShaderCode("../shaders/glsl/cursor.v.glsl"),
+            .fragment_fn = loadShaderCode("../shaders/glsl/cursor.f.glsl"),
+            .step_fn = .per_instance,
+            .blending_enabled = true,
+        } },
     };
 
 /// All the comptime-known info about a pipeline, so that
@@ -265,6 +272,16 @@ pub const Image = extern struct {
     cell_offset: [2]f32 align(8),
     source_rect: [4]f32 align(16),
     dest_size: [2]f32 align(8),
+};
+
+/// Single parameter for the native analytical SDF cursor shader.
+pub const Cursor = extern struct {
+    /// Pixel rectangle in terminal grid space: (x, y, width, height).
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Shape parameters: (corner_radius_px, border_px, style_id, reserved).
+    params: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Non-premultiplied RGBA color.
+    color: [4]u8 = .{ 0, 0, 0, 0 },
 };
 
 /// Single parameter for the bg image shader.

@@ -19,6 +19,8 @@ const constraintWidth = cellpkg.constraintWidth;
 const isCovering = cellpkg.isCovering;
 const rowNeverExtendBg = @import("row.zig").neverExtendBg;
 const Overlay = @import("Overlay.zig");
+const smooth_cursor_pkg = @import("smooth_cursor.zig");
+const SmoothCursor = smooth_cursor_pkg.SmoothCursor;
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
@@ -295,6 +297,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// wakeup.
         kitty_animation_next_ms: ?u64 = null,
 
+        /// Native 120Hz smooth cursor physics state.
+        smooth_cursor: SmoothCursor = .{},
+        /// Monotonic clock origin for smooth cursor timing.
+        smooth_cursor_clock: ?std.Io.Timestamp = null,
+        /// Target grid position for block cursor glyph inversion, toggled
+        /// dynamically once the gliding block reaches the destination cell.
+        smooth_cursor_target_pos: [2]u16 = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
+
         const HighlightTag = enum(u8) {
             search_match,
             search_match_selected,
@@ -366,6 +376,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             uniforms: UniformBuffer,
             cells: CellTextBuffer,
             cells_bg: CellBgBuffer,
+            cursor: CursorBuffer,
 
             grayscale: Texture,
             grayscale_modified: usize = 0,
@@ -390,6 +401,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const UniformBuffer = Buffer(shaderpkg.Uniforms);
             const CellBgBuffer = Buffer(shaderpkg.CellBg);
             const CellTextBuffer = Buffer(shaderpkg.CellText);
+            const CursorBuffer = Buffer(shaderpkg.Cursor);
             const BgImageBuffer = Buffer(shaderpkg.BgImage);
 
             pub fn init(api: GraphicsAPI, custom_shaders: bool) !FrameState {
@@ -409,6 +421,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 errdefer cells.deinit();
                 var cells_bg = try CellBgBuffer.init(api.bgBufferOptions(), 1);
                 errdefer cells_bg.deinit();
+
+                // Create a GPU buffer for the native SDF cursor (up to 2 instances:
+                // optional subtle trail + primary cursor).
+                var cursor = try CursorBuffer.init(api.cursorBufferOptions(), 2);
+                errdefer cursor.deinit();
 
                 // Create a GPU buffer for our background image info.
                 var bg_image_buffer = try BgImageBuffer.init(
@@ -449,6 +466,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .uniforms = uniforms,
                     .cells = cells,
                     .cells_bg = cells_bg,
+                    .cursor = cursor,
                     .bg_image_buffer = bg_image_buffer,
                     .grayscale = grayscale,
                     .color = color,
@@ -462,6 +480,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.uniforms.deinit();
                 self.cells.deinit();
                 self.cells_bg.deinit();
+                self.cursor.deinit();
                 self.grayscale.deinit();
                 self.color.deinit();
                 self.bg_image_buffer.deinit();
@@ -596,6 +615,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_color: ?configpkg.Config.TerminalColor,
             cursor_opacity: f64,
             cursor_text: ?configpkg.Config.TerminalColor,
+            cursor_smooth: bool,
+            cursor_smooth_speed: f32,
+            cursor_smooth_trail: f32,
+            cursor_corner_radius: f32,
             background: terminal.color.RGB,
             background_opacity: f64,
             background_opacity_cells: bool,
@@ -669,6 +692,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .cursor_color = config.@"cursor-color",
                     .cursor_text = config.@"cursor-text",
                     .cursor_opacity = @max(0, @min(1, config.@"cursor-opacity")),
+                    .cursor_smooth = config.@"cursor-smooth",
+                    .cursor_smooth_speed = config.@"cursor-smooth-speed",
+                    .cursor_smooth_trail = config.@"cursor-smooth-trail",
+                    .cursor_corner_radius = config.@"cursor-corner-radius",
 
                     .background = config.background.toTerminalRGB(),
                     .foreground = config.foreground.toTerminalRGB(),
@@ -1125,6 +1152,30 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
         };
 
+        /// Returns true when the native analytical SDF cursor pipeline should
+        /// render the cursor instead of the font-atlas cursor sprite.
+        inline fn useNativeCursor(self: *const Self) bool {
+            return self.config.cursor_smooth and !self.has_custom_shaders;
+        }
+
+        inline fn smoothCursorConfig(self: *const Self) smooth_cursor_pkg.Config {
+            return .{
+                .enabled = self.useNativeCursor(),
+                .speed = self.config.cursor_smooth_speed,
+                .trail = self.config.cursor_smooth_trail,
+                .corner_radius = self.config.cursor_corner_radius,
+            };
+        }
+
+        fn smoothCursorNowNs(self: *Self) i128 {
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            const base = self.smooth_cursor_clock orelse base: {
+                self.smooth_cursor_clock = now;
+                break :base now;
+            };
+            return base.durationTo(now).nanoseconds + 1;
+        }
+
         /// The soonest animation wake this renderer needs, if any:
         /// custom shader animation wants continuous draw-only wakes
         /// at draw_interval_ms while active, and a running Kitty
@@ -1145,6 +1196,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             };
 
+            // Native smooth cursor animates at display refresh cadence until
+            // settled, then immediately drops to 0 wakeups when idle.
+            const smooth_cursor_delay: ?u64 =
+                if (self.useNativeCursor() and self.smooth_cursor.isAnimating() and self.visible)
+                    draw_interval_ms
+                else
+                    null;
+
+            const draw_delay: ?u64 = shader_delay orelse smooth_cursor_delay;
+
             // Kitty animations tick during updateFrame; between
             // updates the deadline is absolute on the animation
             // clock, so a stream of draw wakes recomputing this
@@ -1164,12 +1225,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // An update wake includes a draw, so it wins ties.
             if (kitty_delay) |k| {
-                if (shader_delay == null or k <= shader_delay.?) {
+                if (draw_delay == null or k <= draw_delay.?) {
                     return .{ .delay_ms = k, .kind = .update };
                 }
             }
 
-            if (shader_delay) |s| return .{ .delay_ms = s, .kind = .draw };
+            if (draw_delay) |d| return .{ .delay_ms = d, .kind = .draw };
 
             return null;
         }
@@ -1221,10 +1282,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.visible = visible;
             self.syncDisplayLink(null, null);
 
-            // When we're hidden, release our GPU resources.
+            // When we're hidden, release our GPU resources and snap smooth cursor
+            // on visibility regain so it never flies across the screen after un-hiding.
             if (!visible) {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
+                self.smooth_cursor.requestSnap();
                 self.releaseGpuResources();
             }
         }
@@ -1350,6 +1413,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Update relevant uniforms
             self.updateFontGridUniforms();
+            self.smooth_cursor.requestSnap();
 
             // Force a full rebuild, because cached rows may still reference
             // an outdated atlas from the old grid and this can cause garbage
@@ -1874,6 +1938,51 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Update per-frame custom shader uniforms.
             try self.updateCustomShaderUniformsForFrame();
 
+            // Step native 120Hz smooth cursor physics and build GPU cursor instances.
+            const cursor_step = self.smooth_cursor.step(
+                size_changed,
+                self.smoothCursorConfig(),
+                self.smoothCursorNowNs(),
+            );
+            if (self.useNativeCursor() and cursor_step.visible and cursor_step.style == .block) {
+                self.uniforms.cursor_pos = if (cursor_step.invert_target_cell)
+                    self.smooth_cursor_target_pos
+                else
+                    .{ std.math.maxInt(u16), std.math.maxInt(u16) };
+            }
+
+            var cursor_instances: [2]shaderpkg.Cursor = undefined;
+            var cursor_count: usize = 0;
+            if (self.useNativeCursor() and cursor_step.visible) {
+                const style_id: f32 = switch (cursor_step.style) {
+                    .block => 0.0,
+                    .bar => 1.0,
+                    .underline => 2.0,
+                    .block_hollow => 3.0,
+                    .lock => 0.0,
+                };
+                if (cursor_step.trail_rect) |tr| {
+                    cursor_instances[cursor_count] = .{
+                        .rect = .{ tr.x, tr.y, tr.w, tr.h },
+                        .params = .{ cursor_step.corner_radius, cursor_step.border_px, 0.0, 0.0 },
+                        .color = cursor_step.trail_color,
+                    };
+                    cursor_count += 1;
+                }
+                cursor_instances[cursor_count] = .{
+                    .rect = .{
+                        cursor_step.rect.x,
+                        cursor_step.rect.y,
+                        cursor_step.rect.w,
+                        cursor_step.rect.h,
+                    },
+                    .params = .{ cursor_step.corner_radius, cursor_step.border_px, style_id, 0.0 },
+                    .color = cursor_step.color,
+                };
+                cursor_count += 1;
+                try frame.cursor.sync(cursor_instances[0..cursor_count]);
+            }
+
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
             try frame.cells_bg.sync(self.cells.bg_cells);
@@ -1972,6 +2081,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .kitty_below_text,
                 );
 
+                // Native SDF cursor behind text (solid block / shrinking block).
+                if (cursor_count > 0 and cursor_step.draw_behind_text) {
+                    pass.step(.{
+                        .pipeline = self.shaders.pipelines.cursor,
+                        .uniforms = frame.uniforms.buffer,
+                        .buffers = &.{frame.cursor.buffer},
+                        .draw = .{
+                            .type = .triangle_strip,
+                            .vertex_count = 4,
+                            .instance_count = cursor_count,
+                        },
+                    });
+                }
+
                 // Text.
                 pass.step(.{
                     .pipeline = self.shaders.pipelines.cell_text,
@@ -1990,6 +2113,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .instance_count = fg_count,
                     },
                 });
+
+                // Native SDF cursor in front of text (bar, underline, hollow block).
+                if (cursor_count > 0 and !cursor_step.draw_behind_text) {
+                    pass.step(.{
+                        .pipeline = self.shaders.pipelines.cursor,
+                        .uniforms = frame.uniforms.buffer,
+                        .buffers = &.{frame.cursor.buffer},
+                        .draw = .{
+                            .type = .triangle_strip,
+                            .vertex_count = 4,
+                            .instance_count = cursor_count,
+                        },
+                    });
+                }
 
                 // Kitty images in front of text.
                 self.images.draw(
@@ -2039,7 +2176,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
-            return false;
+            return !sync and cursor_step.just_settled;
         }
 
         // Callback from the graphics API when a frame is completed.
@@ -2214,10 +2351,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     config.bg_image != null;
 
             const old_blending = self.config.blending;
+            const old_cursor_smooth = self.config.cursor_smooth;
             const custom_shaders_changed = !self.config.custom_shaders.equal(config.custom_shaders);
 
             self.config.deinit();
             self.config = config.*;
+
+            if (old_cursor_smooth != self.config.cursor_smooth or custom_shaders_changed) {
+                self.smooth_cursor.requestSnap();
+            }
 
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();
@@ -2255,6 +2397,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.size = size;
             self.updateScreenSizeUniforms();
+            self.smooth_cursor.requestSnap();
 
             // Some graphics APIs need to manually update their viewport,
             // like OpenGL. Do so here.
@@ -2758,10 +2901,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // Setup our cursor rendering information.
+            var native_cursor_target: smooth_cursor_pkg.Target = .{ .visible = false };
             cursor: {
                 // Clear our cursor by default.
                 self.cells.setCursor(null, null);
                 self.uniforms.cursor_pos = .{
+                    std.math.maxInt(u16),
+                    std.math.maxInt(u16),
+                };
+                self.smooth_cursor_target_pos = .{
                     std.math.maxInt(u16),
                     std.math.maxInt(u16),
                 };
@@ -2825,7 +2973,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :cursor_color state.colors.foreground;
                 };
 
-                self.addCursor(
+                native_cursor_target = self.addCursor(
                     &state.cursor,
                     style,
                     cursor_color,
@@ -2845,6 +2993,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         },
                         @intCast(cursor_vp.y),
                     };
+                    self.smooth_cursor_target_pos = self.uniforms.cursor_pos;
 
                     self.uniforms.bools.cursor_wide = switch (wide) {
                         .narrow, .spacer_head => false,
@@ -2891,6 +3040,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     };
                 }
             }
+
+            // Update native smooth cursor physics target (handles blink-off,
+            // preedit, offscreen cursor, and .lock fallback uniformly).
+            self.smooth_cursor.setTarget(
+                native_cursor_target,
+                self.focused,
+                self.smoothCursorConfig(),
+                self.smoothCursorNowNs(),
+            );
 
             // Setup our preedit text.
             if (preedit) |preedit_v| preedit: {
@@ -3541,8 +3699,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_state: *const terminal.RenderState.Cursor,
             cursor_style: renderer.CursorStyle,
             cursor_color: terminal.color.RGB,
-        ) void {
-            const cursor_vp = cursor_state.viewport orelse return;
+        ) smooth_cursor_pkg.Target {
+            const cursor_vp = cursor_state.viewport orelse return .{ .visible = false };
 
             // Add the cursor. We render the cursor over the wide character if
             // we're on the wide character tail.
@@ -3562,6 +3720,67 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const alpha = 255 * self.config.cursor_opacity;
                 break :alpha @intFromFloat(@ceil(alpha));
             };
+
+            // Native analytical SDF cursor path (handles block, bar, underline,
+            // and block_hollow directly on GPU; .lock falls back to font atlas).
+            if (self.useNativeCursor() and cursor_style != .lock) {
+                const cell_w: f32 = @floatFromInt(self.grid_metrics.cell_width);
+                const cell_h: f32 = @floatFromInt(self.grid_metrics.cell_height);
+                const cursor_h: f32 = @floatFromInt(self.grid_metrics.cursor_height);
+                const thickness_u32 = @max(self.grid_metrics.cursor_thickness, 1);
+                const thickness: f32 = @floatFromInt(thickness_u32);
+                const span_w: f32 = if (wide) cell_w * 2.0 else cell_w;
+                const cell_x: f32 = @as(f32, @floatFromInt(x)) * cell_w;
+                const cell_y: f32 = @as(f32, @floatFromInt(cursor_vp.y)) * cell_h;
+
+                // Match font/sprite/Face.zig vertical centering of cursor_height
+                // inside cell_height.
+                const v_center_offset: f32 = @floatFromInt(@divTrunc(
+                    @as(i32, @intCast(self.grid_metrics.cell_height)) -
+                        @as(i32, @intCast(self.grid_metrics.cursor_height)),
+                    2,
+                ));
+
+                const rect: smooth_cursor_pkg.Rect = switch (cursor_style) {
+                    .block, .block_hollow => .{
+                        .x = cell_x,
+                        .y = cell_y + v_center_offset,
+                        .w = span_w,
+                        .h = cursor_h,
+                    },
+                    .bar => .{
+                        // Match font/sprite/draw/special.zig: centered over cell's left edge.
+                        .x = cell_x - @as(f32, @floatFromInt((thickness_u32 + 1) / 2)),
+                        .y = cell_y + v_center_offset,
+                        .w = thickness,
+                        .h = cursor_h,
+                    },
+                    .underline => underline: {
+                        const pad_y = self.grid_metrics.cell_height / 4;
+                        const ul_y = @min(
+                            self.grid_metrics.underline_position,
+                            self.grid_metrics.cell_height +| pad_y -| self.grid_metrics.underline_thickness,
+                        );
+                        break :underline .{
+                            .x = cell_x,
+                            .y = cell_y + @as(f32, @floatFromInt(ul_y)),
+                            .w = span_w,
+                            .h = thickness,
+                        };
+                    },
+                    .lock => unreachable,
+                };
+
+                return .{
+                    .rect = rect,
+                    .color = .{ cursor_color.r, cursor_color.g, cursor_color.b, alpha },
+                    .style = cursor_style,
+                    .border_px = thickness,
+                    .grid_pos = .{ x, cursor_vp.y },
+                    .wide = wide,
+                    .visible = true,
+                };
+            }
 
             const render = switch (cursor_style) {
                 .block,
@@ -3587,7 +3806,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         },
                     ) catch |err| {
                         log.warn("error rendering cursor glyph err={}", .{err});
-                        return;
+                        return .{ .visible = false };
                     };
                 },
 
@@ -3602,12 +3821,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     },
                 ) catch |err| {
                     log.warn("error rendering cursor glyph err={}", .{err});
-                    return;
+                    return .{ .visible = false };
                 } orelse {
                     // This should never happen because we embed nerd
                     // fonts so we just log and return instead of fallback.
                     log.warn("failed to find lock symbol for cursor codepoint=0xF023", .{});
-                    return;
+                    return .{ .visible = false };
                 },
             };
 
@@ -3623,6 +3842,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @intCast(render.glyph.offset_y),
                 },
             }, cursor_style);
+
+            return .{ .visible = false };
         }
 
         fn addPreeditCell(
