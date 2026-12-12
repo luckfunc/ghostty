@@ -14,7 +14,7 @@ A first-class, native GPU-accelerated smooth cursor subsystem built directly int
 | **Transparency / Blur / Display P3** | Native | Extra offscreen texture pass (+1 frame overhead), blend edge artifacts | Single main render pass, zero extra copies, native Display P3 + linear blending |
 | **Setup** | Out of the box | Manual `.glsl` file + `cursor-opacity = 0` + `custom-shader-animation = true` | **Zero config** — enabled out of the box, hot-reloadable via `⌘+Shift+,` |
 
-> **Comparison Videos & Prebuilt macOS App (`Ghostty.app`)**: See the [Releases page](https://github.com/luckfunc/ghostty/releases/tag/smooth-cursor-v1) for side-by-side 3-way Vim Go comparison videos (**Default vs GLSL Shader vs Native SDF**) and the signed Apple Silicon `Ghostty.app` download.
+> **Prebuilt macOS App (`Ghostty.app`)**: Download the Apple Silicon release from the [Releases page](https://github.com/luckfunc/ghostty/releases/tag/smooth-cursor-v1).
 
 ---
 
