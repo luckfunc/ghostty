@@ -338,3 +338,46 @@ struct NSPasteboardGhosttyTests {
         #expect(NSPasteboard.ghostty(unknown) == nil)
     }
 }
+
+struct NSPasteboardImageContentsTests {
+    @Test func testEmptyPasteboardHasNoImage() {
+        let pasteboard = makePasteboard()
+        #expect(!pasteboard.hasImageContents)
+    }
+
+    @Test func testPlainTextHasNoImage() {
+        let pasteboard = makePasteboard()
+        pasteboard.writeObjects([stringItem("hello")])
+        #expect(!pasteboard.hasImageContents)
+    }
+
+    @Test func testFileURLHasNoImage() {
+        let pasteboard = makePasteboard()
+        pasteboard.writeObjects([fileURLItem("file:///Users/test/photo.png")])
+        #expect(!pasteboard.hasImageContents)
+    }
+
+    @Test func testPNGDataHasImage() {
+        let pasteboard = makePasteboard()
+        let item = NSPasteboardItem()
+        item.setData(Data([0x89, 0x50, 0x4e, 0x47]), forType: .png)
+        pasteboard.writeObjects([item])
+        #expect(pasteboard.hasImageContents)
+    }
+
+    @Test func testTIFFDataHasImage() {
+        let pasteboard = makePasteboard()
+        let item = NSPasteboardItem()
+        item.setData(Data([0x49, 0x49, 0x2a, 0x00]), forType: .tiff)
+        pasteboard.writeObjects([item])
+        #expect(pasteboard.hasImageContents)
+    }
+
+    @Test func testJPEGDataHasImage() {
+        let pasteboard = makePasteboard()
+        let item = NSPasteboardItem()
+        item.setData(Data([0xff, 0xd8, 0xff]), forType: .init("public.jpeg"))
+        pasteboard.writeObjects([item])
+        #expect(pasteboard.hasImageContents)
+    }
+}

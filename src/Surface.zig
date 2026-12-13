@@ -3358,6 +3358,46 @@ fn endKeySequence(
     }
 }
 
+/// Synthesize a Ctrl+V press/release directly through the terminal's active
+/// key encoder so macOS TUI apps (e.g. Claude Code, Codex, agy) that read
+/// clipboard images on Ctrl+V work seamlessly when the user presses Cmd+V.
+fn sendCtrlVFallback(self: *Surface) !bool {
+    if (self.child_exited) return false;
+
+    const events = [_]input.KeyEvent{
+        .{
+            .action = .press,
+            .key = .key_v,
+            .mods = .{ .ctrl = true },
+            .consumed_mods = .{},
+            .unshifted_codepoint = 'v',
+            .utf8 = "v",
+        },
+        .{
+            .action = .release,
+            .key = .key_v,
+            .mods = .{ .ctrl = true },
+            .consumed_mods = .{},
+            .unshifted_codepoint = 'v',
+            .utf8 = "",
+        },
+    };
+
+    var sent = false;
+    for (events) |ev| {
+        if (try self.encodeKey(ev, null)) |write_req| {
+            self.queueIo(switch (write_req) {
+                .small => |v| .{ .write_small = v },
+                .stable => |v| .{ .write_stable = v },
+                .alloc => |v| .{ .write_alloc = v },
+            }, .unlocked);
+            sent = true;
+        }
+    }
+
+    return sent;
+}
+
 /// Encodes the key event into a write request. The write request will
 /// always copy or allocate so the caller can safely free the event.
 fn encodeKey(
@@ -5296,10 +5336,16 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             {},
         ),
 
-        .paste_from_clipboard => return (try self.startClipboardRequest(
+        .paste_from_clipboard => switch (try self.startClipboardRequest(
             .standard,
             .{ .paste = .standard },
-        )) == .started,
+        )) {
+            .started => return true,
+            .unavailable_image => if (comptime builtin.target.os.tag == .macos) {
+                return try self.sendCtrlVFallback();
+            } else return false,
+            .unavailable, .unsupported => return false,
+        },
 
         .paste_from_selection => return (try self.startClipboardRequest(
             .selection,
@@ -6533,7 +6579,7 @@ fn kittyClipboardRead(
         // successful read that serves no representations. This never
         // prompts even under an ask policy since there are no contents
         // to disclose.
-        .unavailable => {
+        .unavailable, .unavailable_image => {
             defer req.destroy();
             try self.completeKittyClipboardRead(req, &.{}, &.{});
         },
@@ -6582,7 +6628,7 @@ fn kittyClipboardWrite(
         // unsupported primary selection. Writes carry their own
         // contents so there is no meaningful unavailable state; treat
         // it the same.
-        .unavailable, .unsupported => {
+        .unavailable, .unavailable_image, .unsupported => {
             defer req.destroy();
             try self.kittyClipboardStatus(.write, req.id, req.terminator, .ENOSYS);
         },

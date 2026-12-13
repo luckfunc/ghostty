@@ -54,6 +54,17 @@ extension NSPasteboard {
         return strings.joined(separator: " ")
     }
 
+    /// Returns true when the pasteboard advertises at least one image type
+    /// (such as PNG, TIFF, JPEG, etc.) without reading the underlying payload.
+    var hasImageContents: Bool {
+        let availableTypes = types ?? []
+        return availableTypes.contains { type in
+            if type == .png || type == .tiff { return true }
+            guard let utType = UTType(type.rawValue) else { return false }
+            return utType.conforms(to: .image)
+        }
+    }
+
     /// The file URLs on the pasteboard, e.g. files copied in Finder.
     private var ghosttyFileURLs: [URL] {
         (pasteboardItems ?? []).compactMap { item in

@@ -91,6 +91,10 @@ pub const ClipboardReadResult = enum(c_int) {
     /// The clipboard itself can't be read (e.g. a primary selection on
     /// a platform without one). The request was not started.
     unsupported = 2,
+
+    /// The clipboard has no requested text contents, but does advertise image
+    /// contents (used by macOS paste fallback to forward Ctrl+V to TUIs).
+    unavailable_image = 3,
 };
 
 /// Clipboard request. This is used to request clipboard contents and must

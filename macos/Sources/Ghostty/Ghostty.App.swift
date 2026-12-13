@@ -333,7 +333,9 @@ extension Ghostty {
             // With nothing to serve and no listing requested there is
             // nothing to complete the read with.
             if contents.isEmpty && !list {
-                return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
+                return pasteboard.hasImageContents
+                    ? GHOSTTY_CLIPBOARD_READ_UNAVAILABLE_IMAGE
+                    : GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
             }
 
             completeClipboardRequest(
