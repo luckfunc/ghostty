@@ -339,45 +339,90 @@ struct NSPasteboardGhosttyTests {
     }
 }
 
-struct NSPasteboardImageContentsTests {
-    @Test func testEmptyPasteboardHasNoImage() {
-        let pasteboard = makePasteboard()
-        #expect(!pasteboard.hasImageContents)
+struct NSPasteboardImageMaterializationTests {
+    private func makeTempDir() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ghostty-test-\(UUID().uuidString)", isDirectory: true)
     }
 
-    @Test func testPlainTextHasNoImage() {
-        let pasteboard = makePasteboard()
-        pasteboard.writeObjects([stringItem("hello")])
-        #expect(!pasteboard.hasImageContents)
+    private func make1x1Bitmap() -> NSBitmapImageRep {
+        NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 1,
+            pixelsHigh: 1,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
     }
 
-    @Test func testFileURLHasNoImage() {
-        let pasteboard = makePasteboard()
-        pasteboard.writeObjects([fileURLItem("file:///Users/test/photo.png")])
-        #expect(!pasteboard.hasImageContents)
+    @Test func testNonImagePasteboardsReturnNil() {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let empty = makePasteboard()
+        #expect(empty.materializeImageFilePath(in: dir) == nil)
+
+        let text = makePasteboard()
+        text.writeObjects([stringItem("hello")])
+        #expect(text.materializeImageFilePath(in: dir) == nil)
+
+        let file = makePasteboard()
+        file.writeObjects([fileURLItem("file:///Users/test/photo.png")])
+        #expect(file.materializeImageFilePath(in: dir) == nil)
     }
 
-    @Test func testPNGDataHasImage() {
+    @Test func testPNGDataMaterializesFile() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let png = try #require(make1x1Bitmap().representation(using: .png, properties: [:]))
         let pasteboard = makePasteboard()
         let item = NSPasteboardItem()
-        item.setData(Data([0x89, 0x50, 0x4e, 0x47]), forType: .png)
+        item.setData(png, forType: .png)
         pasteboard.writeObjects([item])
-        #expect(pasteboard.hasImageContents)
+
+        let path = try #require(pasteboard.materializeImageFilePath(in: dir))
+        #expect(path.hasSuffix(".png"))
+        let written = try Data(contentsOf: URL(fileURLWithPath: path))
+        #expect(written == png)
     }
 
-    @Test func testTIFFDataHasImage() {
+    @Test func testTIFFDataConvertsToPNGFile() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tiff = try #require(make1x1Bitmap().tiffRepresentation)
         let pasteboard = makePasteboard()
         let item = NSPasteboardItem()
-        item.setData(Data([0x49, 0x49, 0x2a, 0x00]), forType: .tiff)
+        item.setData(tiff, forType: .tiff)
         pasteboard.writeObjects([item])
-        #expect(pasteboard.hasImageContents)
+
+        let path = try #require(pasteboard.materializeImageFilePath(in: dir))
+        #expect(path.hasSuffix(".png"))
+        let written = try Data(contentsOf: URL(fileURLWithPath: path))
+        #expect(Array(written.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
     }
 
-    @Test func testJPEGDataHasImage() {
+    @Test func testPrunesStaleMaterializedFiles() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let png = try #require(make1x1Bitmap().representation(using: .png, properties: [:]))
         let pasteboard = makePasteboard()
         let item = NSPasteboardItem()
-        item.setData(Data([0xff, 0xd8, 0xff]), forType: .init("public.jpeg"))
+        item.setData(png, forType: .png)
         pasteboard.writeObjects([item])
-        #expect(pasteboard.hasImageContents)
+
+        for _ in 0..<4 {
+            #expect(pasteboard.materializeImageFilePath(in: dir, maxRetainedFiles: 2) != nil)
+        }
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(files.count == 2)
     }
 }

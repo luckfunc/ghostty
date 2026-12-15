@@ -54,14 +54,88 @@ extension NSPasteboard {
         return strings.joined(separator: " ")
     }
 
-    /// Returns true when the pasteboard advertises at least one image type
-    /// (such as PNG, TIFF, JPEG, etc.) without reading the underlying payload.
-    var hasImageContents: Bool {
+    /// Default temporary directory for materialized clipboard image files.
+    static var ghosttyImagePasteDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ghostty-clipboard", isDirectory: true)
+    }
+
+    /// Writes the pasteboard's image representation (if any) to a PNG file in
+    /// `directory` and returns its shell-escaped path. Returns nil when the
+    /// pasteboard has no decodable image data.
+    ///
+    /// Older materialized files in `directory` are pruned so temporary storage
+    /// remains bounded.
+    func materializeImageFilePath(
+        in directory: URL = NSPasteboard.ghosttyImagePasteDirectory,
+        maxRetainedFiles: Int = 32
+    ) -> String? {
+        guard let pngData = ghosttyImagePNGData() else { return nil }
+
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let fileURL = directory.appendingPathComponent(
+                "clipboard-\(UUID().uuidString.lowercased()).png"
+            )
+            try pngData.write(to: fileURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            Self.pruneImagePasteDirectory(directory, maxRetainedFiles: maxRetainedFiles)
+            return Ghostty.Shell.escape(fileURL.path)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Extracts PNG bytes from the pasteboard's image representations, preferring
+    /// raw PNG data directly and converting TIFF/other image formats to PNG.
+    private func ghosttyImagePNGData() -> Data? {
+        if let png = data(forType: .png), !png.isEmpty {
+            return png
+        }
+
         let availableTypes = types ?? []
-        return availableTypes.contains { type in
-            if type == .png || type == .tiff { return true }
-            guard let utType = UTType(type.rawValue) else { return false }
-            return utType.conforms(to: .image)
+        for type in availableTypes {
+            let isImage = type == .tiff || (UTType(type.rawValue)?.conforms(to: .image) ?? false)
+            guard isImage, let raw = data(forType: type), !raw.isEmpty else { continue }
+
+            if let rep = NSBitmapImageRep(data: raw),
+               let png = rep.representation(using: .png, properties: [:]) {
+                return png
+            }
+            if let image = NSImage(data: raw),
+               let tiff = image.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                return png
+            }
+        }
+
+        return nil
+    }
+
+    private static func pruneImagePasteDirectory(_ directory: URL, maxRetainedFiles: Int) {
+        guard maxRetainedFiles > 0 else { return }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), urls.count > maxRetainedFiles else {
+            return
+        }
+
+        let sorted = urls.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        for stale in sorted.dropFirst(maxRetainedFiles) {
+            try? fm.removeItem(at: stale)
         }
     }
 

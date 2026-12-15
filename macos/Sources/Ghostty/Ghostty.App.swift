@@ -60,14 +60,15 @@ extension Ghostty {
                 supports_selection_clipboard: true,
                 wakeup_cb: { userdata in App.wakeup(userdata) },
                 action_cb: { app, target, action in App.action(app, target: target, action: action) },
-                read_clipboard_cb: { userdata, loc, state, mimes, mimesLen, list in
+                read_clipboard_cb: { userdata, loc, state, mimes, mimesLen, list, request in
                     App.readClipboard(
                         userdata,
                         location: loc,
                         state: state,
                         mimes: mimes,
                         mimesLen: mimesLen,
-                        list: list) },
+                        list: list,
+                        request: request) },
                 confirm_read_clipboard_cb: { userdata, confirm, state, request in
                     App.confirmReadClipboard(
                         userdata,
@@ -301,7 +302,8 @@ extension Ghostty {
             state: UnsafeMutableRawPointer,
             mimes: UnsafePointer<UnsafePointer<CChar>>,
             mimesLen: Int,
-            list: Bool
+            list: Bool,
+            request: ghostty_clipboard_request_e
         ) -> ghostty_clipboard_read_result_e {
             let surfaceView = self.surfaceUserdata(from: userdata)
             guard let surface = surfaceView.surface else {
@@ -330,12 +332,20 @@ extension Ghostty {
             // The listing of available types, only gathered when requested.
             let available: [String] = list ? pasteboard.ghosttyAvailableMimes() : []
 
+            // For direct user pastes with no text/file representation, materialize
+            // any clipboard image into a temporary PNG file and paste its
+            // shell-escaped path (matching dropped files, without affecting
+            // OSC 52 or Kitty mode 5522 reads).
+            if contents.isEmpty && !list && request == GHOSTTY_CLIPBOARD_REQUEST_PASTE {
+                if let path = pasteboard.materializeImageFilePath() {
+                    contents.append(.init(mime: "text/plain", data: Data(path.utf8)))
+                }
+            }
+
             // With nothing to serve and no listing requested there is
             // nothing to complete the read with.
             if contents.isEmpty && !list {
-                return pasteboard.hasImageContents
-                    ? GHOSTTY_CLIPBOARD_READ_UNAVAILABLE_IMAGE
-                    : GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
+                return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
             }
 
             completeClipboardRequest(

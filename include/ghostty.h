@@ -139,7 +139,6 @@ typedef enum {
   GHOSTTY_CLIPBOARD_READ_STARTED,
   GHOSTTY_CLIPBOARD_READ_UNAVAILABLE,
   GHOSTTY_CLIPBOARD_READ_UNSUPPORTED,
-  GHOSTTY_CLIPBOARD_READ_UNAVAILABLE_IMAGE,
 } ghostty_clipboard_read_result_e;
 
 typedef enum {
@@ -1101,7 +1100,8 @@ typedef ghostty_clipboard_read_result_e (*ghostty_runtime_read_clipboard_cb)(
     void*,
     const char* const GHOSTTY_NONNULL* GHOSTTY_NONNULL,
     size_t,
-    bool);
+    bool,
+    ghostty_clipboard_request_e);
 typedef void (*ghostty_runtime_confirm_read_clipboard_cb)(
     void* GHOSTTY_NULLABLE,
     const ghostty_clipboard_confirm_s*,

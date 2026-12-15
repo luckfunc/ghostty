@@ -72,6 +72,7 @@ pub const App = struct {
             [*]const [*:0]const u8,
             usize,
             bool,
+            apprt.ClipboardRequestType,
         ) callconv(.c) apprt.ClipboardReadResult,
 
         /// This may be called after a read clipboard call to request
@@ -930,6 +931,7 @@ pub const Surface = struct {
             mimes.ptr,
             mimes.len,
             list,
+            state,
         );
 
         // Only a started request completes later and keeps the state.
