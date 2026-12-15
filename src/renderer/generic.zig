@@ -301,9 +301,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         smooth_cursor: SmoothCursor = .{},
         /// Monotonic clock origin for smooth cursor timing.
         smooth_cursor_clock: ?std.Io.Timestamp = null,
-        /// Target grid position for block cursor glyph inversion, toggled
-        /// dynamically once the gliding block reaches the destination cell.
-        smooth_cursor_target_pos: [2]u16 = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
 
         const HighlightTag = enum(u8) {
             search_match,
@@ -1711,6 +1708,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
 
+                // Shift smooth cursor vertically when the viewport scrolls so
+                // it stays rigidly anchored to its scrolled row instead of
+                // lagging behind the text.
+                if (self.scrollbar.total > 0 and
+                    critical.scrollbar.total > 0 and
+                    self.scrollbar.len == critical.scrollbar.len)
+                {
+                    const prev_from_bottom = self.scrollbar.total -| self.scrollbar.len -| self.scrollbar.offset;
+                    const curr_from_bottom = critical.scrollbar.total -| critical.scrollbar.len -| critical.scrollbar.offset;
+                    if (prev_from_bottom != curr_from_bottom) {
+                        const delta_rows: i64 = @as(i64, @intCast(curr_from_bottom)) -
+                            @as(i64, @intCast(prev_from_bottom));
+                        const cell_h: f32 = @floatFromInt(self.grid_metrics.cell_height);
+                        self.smooth_cursor.shiftY(@as(f32, @floatFromInt(delta_rows)) * cell_h);
+                    }
+                }
+
                 // Build our GPU cells
                 self.rebuildCells(
                     critical.preedit,
@@ -1944,11 +1958,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.smoothCursorConfig(),
                 self.smoothCursorNowNs(),
             );
-            if (self.useNativeCursor() and cursor_step.visible and cursor_step.style == .block) {
-                self.uniforms.cursor_pos = if (cursor_step.invert_target_cell)
-                    self.smooth_cursor_target_pos
-                else
-                    .{ std.math.maxInt(u16), std.math.maxInt(u16) };
+            if (self.useNativeCursor() and cursor_step.visible and cursor_step.draw_behind_text) {
+                // Use exact per-pixel analytical SDF text inversion against the
+                // live animated block rect instead of whole-cell vertex inversion.
+                self.uniforms.cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) };
+                self.uniforms.smooth_cursor_rect = .{
+                    cursor_step.rect.x,
+                    cursor_step.rect.y,
+                    cursor_step.rect.w,
+                    cursor_step.rect.h,
+                };
+                self.uniforms.smooth_cursor_corner_radius = cursor_step.corner_radius;
+            } else {
+                self.uniforms.smooth_cursor_rect = .{ 0, 0, 0, 0 };
+                self.uniforms.smooth_cursor_corner_radius = 0;
             }
 
             var cursor_instances: [2]shaderpkg.Cursor = undefined;
@@ -2909,10 +2932,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     std.math.maxInt(u16),
                     std.math.maxInt(u16),
                 };
-                self.smooth_cursor_target_pos = .{
-                    std.math.maxInt(u16),
-                    std.math.maxInt(u16),
-                };
 
                 // If the cursor isn't visible on the viewport, don't show
                 // a cursor. Otherwise, get our cursor cell, because we may
@@ -2993,7 +3012,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         },
                         @intCast(cursor_vp.y),
                     };
-                    self.smooth_cursor_target_pos = self.uniforms.cursor_pos;
 
                     self.uniforms.bools.cursor_wide = switch (wide) {
                         .narrow, .spacer_head => false,

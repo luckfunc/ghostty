@@ -32,8 +32,10 @@ const uint IS_CURSOR_GLYPH = 2u;
 out CellTextVertexOut {
     flat uint atlas;
     flat vec4 color;
+    flat vec4 cursor_color;
     flat vec4 bg_color;
     vec2 tex_coord;
+    vec2 grid_pixel;
 } out_data;
 
 layout(binding = 1, std430) readonly buffer bg_cells {
@@ -106,6 +108,7 @@ void main() {
     // and glyph offset to create the correct bounding box for the glyph.
     cell_pos = cell_pos + size * corner + offset;
     gl_Position = projection_matrix * vec4(cell_pos.x, cell_pos.y, 0.0f, 1.0f);
+    out_data.grid_pixel = cell_pos;
 
     // Calculate the texture coordinate in pixels. This is NOT normalized
     // (between 0.0 and 1.0), and does not need to be, since the texture will
@@ -134,6 +137,11 @@ void main() {
         // Ensure our minimum contrast
         out_data.color = contrasted_color(min_contrast, out_data.color, out_data.bg_color);
     }
+
+    vec4 cursor_text_color = load_color(unpack4u8(cursor_color_packed_4u8), true);
+    out_data.cursor_color = (glyph_bools & IS_CURSOR_GLYPH) == 0
+        ? cursor_text_color
+        : out_data.color;
 
     // Check if current position is under cursor (including wide cursor)
     bool is_cursor_pos = ((grid_pos.x == cursor_pos.x) || (cursor_wide && (grid_pos.x == (cursor_pos.x + 1)))) && (grid_pos.y == cursor_pos.y);

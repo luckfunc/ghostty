@@ -261,6 +261,14 @@ pub const Uniforms = extern struct {
         use_linear_correction: bool align(1) = false,
     },
 
+    /// Live animated block cursor rectangle in grid-pixel space (x, y, w, h)
+    /// for per-pixel analytical SDF text inversion. Zero width/height disables
+    /// per-pixel inversion and falls back to whole-cell `cursor_pos`.
+    smooth_cursor_rect: [4]f32 align(16) = .{ 0, 0, 0, 0 },
+
+    /// Analytical SDF corner radius in pixels matching `smooth_cursor_rect`.
+    smooth_cursor_corner_radius: f32 align(4) = 0,
+
     const PaddingExtend = packed struct(u8) {
         left: bool = false,
         right: bool = false,

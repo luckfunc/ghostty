@@ -7,11 +7,6 @@ flat in vec4 cursor_color;
 
 layout(location = 0) out vec4 out_FragColor;
 
-float sdf_rounded_box(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-
 void main() {
     vec2 hs = half_size;
     if (hs.x <= 0.0 || hs.y <= 0.0) {

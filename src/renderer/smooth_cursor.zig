@@ -88,8 +88,6 @@ pub const StepOutput = struct {
     corner_radius: f32 = 0.0,
     /// True when this cursor should be rendered before cell_text (e.g. solid block).
     draw_behind_text: bool = false,
-    /// True when the destination cell's glyph color should be inverted for block cursor.
-    invert_target_cell: bool = false,
     /// Optional subtle trail hull rect (null when trail == 0 or settled).
     trail_rect: ?Rect = null,
     trail_color: [4]u8 = .{ 0, 0, 0, 0 },
@@ -153,6 +151,16 @@ pub const SmoothCursor = struct {
         self.needs_snap = false;
     }
 
+    /// Translate in-flight geometry vertically (e.g. when the viewport scrolls)
+    /// so the cursor stays rigidly anchored to its scrolled row instead of
+    /// lagging behind the text.
+    pub fn shiftY(self: *SmoothCursor, dy: f32) void {
+        if (!self.initialized or dy == 0) return;
+        self.curr.y += dy;
+        self.trail.y += dy;
+        self.target.rect.y += dy;
+    }
+
     /// Update the desired target cursor state from the terminal grid.
     ///
     /// Does NOT reset in-flight interpolation position when the target changes
@@ -178,6 +186,7 @@ pub const SmoothCursor = struct {
 
         const base_lambda = config.clampedSpeed();
         const prev_target = self.target;
+        const became_visible = !prev_target.visible and new_target.visible;
 
         const geom_changed = !prev_target.rect.eql(new_target.rect);
         const color_changed = !std.mem.eql(u8, &prev_target.color, &new_target.color);
@@ -220,6 +229,12 @@ pub const SmoothCursor = struct {
             } else {
                 self.snapToTarget(now_ns, base_lambda);
             }
+        } else if (became_visible and self.hasPendingDelta(config)) {
+            // Cursor was hidden mid-flight (e.g. DECTCEM during TUI redraw or
+            // blink-off) and reappeared at the same target before settling:
+            // resume converging instead of freezing at the intermediate pos.
+            self.last_step_ns = now_ns;
+            self.animating = true;
         }
     }
 
@@ -327,18 +342,6 @@ pub const SmoothCursor = struct {
             self.target.style == .block or
             (self.prev_style == .block and self.curr.w > self.target.rect.w * 1.5);
 
-        // For block cursors, only invert the destination cell's glyph color once
-        // the animated block actually reaches/overlaps the destination cell.
-        // This prevents premature glyph inversion flicker during long jumps.
-        const invert_target_cell = if (self.target.style != .block)
-            false
-        else if (!self.animating)
-            true
-        else
-            @abs(self.curr.x - self.target.rect.x) <= self.target.rect.w * 0.55 and
-                @abs(self.curr.y - self.target.rect.y) <= self.target.rect.h * 0.55 and
-                self.curr.w >= self.target.rect.w * 0.55;
-
         var trail_rect: ?Rect = null;
         var trail_color: [4]u8 = .{ 0, 0, 0, 0 };
         if (trail_strength > 0.01 and self.animating) {
@@ -362,7 +365,6 @@ pub const SmoothCursor = struct {
             .border_px = self.target.border_px,
             .corner_radius = corner_radius,
             .draw_behind_text = draw_behind_text,
-            .invert_target_cell = invert_target_cell,
             .trail_rect = trail_rect,
             .trail_color = trail_color,
             .animating = self.animating,
@@ -393,7 +395,8 @@ pub const SmoothCursor = struct {
 // Unit Tests
 //-------------------------------------------------------------------
 
-test "SmoothCursor: first frame snaps cleanly without animation" {
+test "smooth_cursor: first frame snaps cleanly without animation" {
+    const testing = std.testing;
     var sc: SmoothCursor = .{};
     const cfg: Config = .{};
     const t0: i128 = 1_000_000_000;
@@ -405,17 +408,18 @@ test "SmoothCursor: first frame snaps cleanly without animation" {
         .visible = true,
     }, true, cfg, t0);
 
-    try std.testing.expect(!sc.isAnimating());
+    try testing.expect(!sc.isAnimating());
     const out = sc.step(false, cfg, t0);
-    try std.testing.expect(out.visible);
-    try std.testing.expect(!out.animating);
-    try std.testing.expectEqual(@as(f32, 100), out.rect.x);
-    try std.testing.expectEqual(@as(f32, 200), out.rect.y);
-    try std.testing.expectEqual(@as(f32, 4), out.rect.w);
-    try std.testing.expect(out.trail_rect == null);
+    try testing.expect(out.visible);
+    try testing.expect(!out.animating);
+    try testing.expectEqual(@as(f32, 100), out.rect.x);
+    try testing.expectEqual(@as(f32, 200), out.rect.y);
+    try testing.expectEqual(@as(f32, 4), out.rect.w);
+    try testing.expect(out.trail_rect == null);
 }
 
-test "SmoothCursor: rigid glide converges cleanly and settles to 0% idle" {
+test "smooth_cursor: rigid glide converges cleanly and settles to 0% idle" {
+    const testing = std.testing;
     var sc: SmoothCursor = .{};
     const cfg: Config = .{ .speed = 30.0, .trail = 0.0 };
     var now: i128 = 1_000_000_000;
@@ -437,7 +441,7 @@ test "SmoothCursor: rigid glide converges cleanly and settles to 0% idle" {
         .visible = true,
     }, true, cfg, now);
 
-    try std.testing.expect(sc.isAnimating());
+    try testing.expect(sc.isAnimating());
 
     // Step at 120Hz (8.33ms per frame).
     const frame_ns: i128 = 8_333_333;
@@ -447,9 +451,9 @@ test "SmoothCursor: rigid glide converges cleanly and settles to 0% idle" {
     while (frames < 120) : (frames += 1) {
         now += frame_ns;
         const out = sc.step(false, cfg, now);
-        try std.testing.expect(out.rect.x >= prev_x);
-        try std.testing.expect(out.rect.x <= 200.0);
-        try std.testing.expect(out.trail_rect == null);
+        try testing.expect(out.rect.x >= prev_x);
+        try testing.expect(out.rect.x <= 200.0);
+        try testing.expect(out.trail_rect == null);
         prev_x = out.rect.x;
         if (out.just_settled) {
             saw_just_settled = true;
@@ -457,14 +461,14 @@ test "SmoothCursor: rigid glide converges cleanly and settles to 0% idle" {
         }
     }
 
-    try std.testing.expect(saw_just_settled);
-    try std.testing.expect(!sc.isAnimating());
-    try std.testing.expectEqual(@as(f32, 200.0), sc.curr.x);
-    // Should settle in well under 400ms (~30 frames at 120Hz).
-    try std.testing.expect(frames > 5 and frames < 50);
+    try testing.expect(saw_just_settled);
+    try testing.expect(!sc.isAnimating());
+    try testing.expectEqual(@as(f32, 200.0), sc.curr.x);
+    try testing.expect(frames > 5 and frames < 50);
 }
 
-test "SmoothCursor: rapid keystrokes boost stiffness and never reset mid-flight" {
+test "smooth_cursor: rapid keystrokes boost stiffness and never reset mid-flight" {
+    const testing = std.testing;
     var sc: SmoothCursor = .{};
     const cfg: Config = .{ .speed = 30.0 };
     var now: i128 = 1_000_000_000;
@@ -476,7 +480,6 @@ test "SmoothCursor: rapid keystrokes boost stiffness and never reset mid-flight"
         .visible = true,
     }, true, cfg, now);
 
-    // First keystroke
     now += 200 * std.time.ns_per_ms;
     sc.setTarget(.{
         .rect = .{ .x = 20, .y = 0, .w = 4, .h = 40 },
@@ -484,15 +487,14 @@ test "SmoothCursor: rapid keystrokes boost stiffness and never reset mid-flight"
         .style = .bar,
         .visible = true,
     }, true, cfg, now);
-    try std.testing.expectEqual(@as(f32, 30.0), sc.active_lambda);
+    try testing.expectEqual(@as(f32, 30.0), sc.active_lambda);
 
-    // Advance 16ms -> cursor moves partway toward 20.
     now += 16 * std.time.ns_per_ms;
     const mid = sc.step(false, cfg, now);
-    try std.testing.expect(mid.rect.x > 5.0 and mid.rect.x < 19.0);
+    try testing.expect(mid.rect.x > 5.0 and mid.rect.x < 19.0);
 
     // Second rapid keystroke 40ms later (< 95ms threshold):
-    // must boost lambda AND preserve in-flight position without jumping back!
+    // must boost lambda and preserve in-flight position without jumping back.
     now += 40 * std.time.ns_per_ms;
     sc.setTarget(.{
         .rect = .{ .x = 40, .y = 0, .w = 4, .h = 40 },
@@ -501,42 +503,24 @@ test "SmoothCursor: rapid keystrokes boost stiffness and never reset mid-flight"
         .visible = true,
     }, true, cfg, now);
 
-    try std.testing.expect(sc.active_lambda > 45.0);
-    try std.testing.expectEqual(mid.rect.x, sc.curr.x);
+    try testing.expect(sc.active_lambda > 45.0);
+    try testing.expectEqual(mid.rect.x, sc.curr.x);
 }
 
-test "SmoothCursor: Vim block <-> bar morphs width smoothly and delays block inversion" {
+test "smooth_cursor: block to bar morphs width behind text while shrinking" {
+    const testing = std.testing;
     var sc: SmoothCursor = .{};
     const cfg: Config = .{ .speed = 30.0 };
     var now: i128 = 1_000_000_000;
 
-    // Start in Vim Normal mode (block) at cell (0, 0).
-    sc.setTarget(.{
-        .rect = .{ .x = 0, .y = 0, .w = 20, .h = 40 },
-        .color = .{ 240, 240, 240, 255 },
-        .style = .block,
-        .visible = true,
-    }, true, cfg, now);
-    const s0 = sc.step(false, cfg, now);
-    try std.testing.expect(s0.draw_behind_text);
-    try std.testing.expect(s0.invert_target_cell);
-
-    // Jump far down in Normal mode: invert_target_cell should stay false while far away!
-    now += 200 * std.time.ns_per_ms;
     sc.setTarget(.{
         .rect = .{ .x = 0, .y = 400, .w = 20, .h = 40 },
         .color = .{ 240, 240, 240, 255 },
         .style = .block,
         .visible = true,
     }, true, cfg, now);
-    now += 8 * std.time.ns_per_ms;
-    const s_far = sc.step(false, cfg, now);
-    try std.testing.expect(s_far.animating);
-    try std.testing.expect(!s_far.invert_target_cell);
-
-    // Snap, then enter Insert mode (block -> bar morph).
-    const s_arrived = sc.step(true, cfg, now);
-    try std.testing.expect(s_arrived.invert_target_cell);
+    const s0 = sc.step(false, cfg, now);
+    try testing.expect(s0.draw_behind_text);
 
     now += 200 * std.time.ns_per_ms;
     sc.setTarget(.{
@@ -547,12 +531,16 @@ test "SmoothCursor: Vim block <-> bar morphs width smoothly and delays block inv
     }, true, cfg, now);
     now += 8 * std.time.ns_per_ms;
     const s_morph = sc.step(false, cfg, now);
-    try std.testing.expect(s_morph.animating);
-    try std.testing.expect(s_morph.rect.w > 4.0 and s_morph.rect.w < 20.0);
-    try std.testing.expect(!s_morph.invert_target_cell);
+    try testing.expect(s_morph.animating);
+    try testing.expect(s_morph.rect.w > 4.0 and s_morph.rect.w < 20.0);
+    try testing.expect(s_morph.draw_behind_text);
+
+    const s_done = sc.step(true, cfg, now);
+    try testing.expect(!s_done.draw_behind_text);
 }
 
-test "SmoothCursor: blink-off preserves position and focus/resize snap cleanly" {
+test "smooth_cursor: blink-off preserves position and focus snaps cleanly" {
+    const testing = std.testing;
     var sc: SmoothCursor = .{};
     const cfg: Config = .{};
     var now: i128 = 1_000_000_000;
@@ -564,15 +552,15 @@ test "SmoothCursor: blink-off preserves position and focus/resize snap cleanly" 
         .visible = true,
     }, true, cfg, now);
 
-    // Blink off: output hidden, animating false, curr preserved.
+    // Blink off while settled: hidden, animating false, curr preserved.
     now += 500 * std.time.ns_per_ms;
     sc.setTarget(.{ .visible = false }, true, cfg, now);
     const hidden = sc.step(false, cfg, now);
-    try std.testing.expect(!hidden.visible);
-    try std.testing.expect(!hidden.animating);
-    try std.testing.expectEqual(@as(f32, 120), sc.curr.x);
+    try testing.expect(!hidden.visible);
+    try testing.expect(!hidden.animating);
+    try testing.expectEqual(@as(f32, 120), sc.curr.x);
 
-    // Blink back on at same spot: should NOT animate!
+    // Blink back on at same spot: should NOT animate.
     now += 500 * std.time.ns_per_ms;
     sc.setTarget(.{
         .rect = .{ .x = 120, .y = 80, .w = 4, .h = 40 },
@@ -580,7 +568,7 @@ test "SmoothCursor: blink-off preserves position and focus/resize snap cleanly" 
         .style = .bar,
         .visible = true,
     }, true, cfg, now);
-    try std.testing.expect(!sc.isAnimating());
+    try testing.expect(!sc.isAnimating());
 
     // Focus change snaps immediately.
     now += 200 * std.time.ns_per_ms;
@@ -590,6 +578,82 @@ test "SmoothCursor: blink-off preserves position and focus/resize snap cleanly" 
         .style = .block_hollow,
         .visible = true,
     }, false, cfg, now);
-    try std.testing.expect(!sc.isAnimating());
-    try std.testing.expectEqual(@as(f32, 300), sc.curr.x);
+    try testing.expect(!sc.isAnimating());
+    try testing.expectEqual(@as(f32, 300), sc.curr.x);
+}
+
+test "smooth_cursor: mid-flight hide and show resumes converging" {
+    const testing = std.testing;
+    var sc: SmoothCursor = .{};
+    const cfg: Config = .{ .speed = 30.0 };
+    var now: i128 = 1_000_000_000;
+
+    sc.setTarget(.{
+        .rect = .{ .x = 0, .y = 0, .w = 20, .h = 40 },
+        .color = .{ 255, 255, 255, 255 },
+        .style = .block,
+        .visible = true,
+    }, true, cfg, now);
+    _ = sc.step(false, cfg, now);
+
+    // Begin gliding toward x=200.
+    now += 100 * std.time.ns_per_ms;
+    sc.setTarget(.{
+        .rect = .{ .x = 200, .y = 0, .w = 20, .h = 40 },
+        .color = .{ 255, 255, 255, 255 },
+        .style = .block,
+        .visible = true,
+    }, true, cfg, now);
+    now += 8 * std.time.ns_per_ms;
+    const mid = sc.step(false, cfg, now);
+    try testing.expect(mid.animating);
+    try testing.expect(mid.rect.x < 150.0);
+
+    // Hide mid-flight (e.g. DECTCEM during TUI redraw) and show again at the same target.
+    now += 4 * std.time.ns_per_ms;
+    sc.setTarget(.{ .visible = false }, true, cfg, now);
+    try testing.expect(!sc.isAnimating());
+
+    now += 4 * std.time.ns_per_ms;
+    sc.setTarget(.{
+        .rect = .{ .x = 200, .y = 0, .w = 20, .h = 40 },
+        .color = .{ 255, 255, 255, 255 },
+        .style = .block,
+        .visible = true,
+    }, true, cfg, now);
+    try testing.expect(sc.isAnimating());
+
+    // Stepping resumes smoothly toward x=200 instead of staying frozen.
+    now += 16 * std.time.ns_per_ms;
+    const resumed = sc.step(false, cfg, now);
+    try testing.expect(resumed.rect.x > mid.rect.x);
+}
+
+test "smooth_cursor: shiftY anchors cursor on viewport scroll without animating" {
+    const testing = std.testing;
+    var sc: SmoothCursor = .{};
+    const cfg: Config = .{ .speed = 30.0 };
+    var now: i128 = 1_000_000_000;
+
+    sc.setTarget(.{
+        .rect = .{ .x = 40, .y = 200, .w = 20, .h = 40 },
+        .color = .{ 255, 255, 255, 255 },
+        .style = .block,
+        .visible = true,
+    }, true, cfg, now);
+    _ = sc.step(false, cfg, now);
+
+    // Viewport scrolls up by 3 rows (+120px): cursor shifts in lockstep.
+    now += 16 * std.time.ns_per_ms;
+    sc.shiftY(120);
+    sc.setTarget(.{
+        .rect = .{ .x = 40, .y = 320, .w = 20, .h = 40 },
+        .color = .{ 255, 255, 255, 255 },
+        .style = .block,
+        .visible = true,
+    }, true, cfg, now);
+
+    try testing.expect(!sc.isAnimating());
+    const out = sc.step(false, cfg, now);
+    try testing.expectEqual(@as(f32, 320), out.rect.y);
 }

@@ -7,7 +7,7 @@ A first-class, native GPU-accelerated smooth cursor subsystem built directly int
 | Capability | Official Default | Official + GLSL Post-Process Shader | This Fork (Native SDF Metal + DisplayLink) |
 | --- | --- | --- | --- |
 | **Motion smoothness** | Instant discrete jump | Single-step ease-out between `iPreviousCursor` and `iCurrentCursor` | Continuous 4D exponential damper driven by hardware `CVDisplayLink` |
-| **Block cursor text readability** | Crisp inverted glyph | **Obscures/blots out character underneath** (post-process runs after text rasterization) | **Crisp inverted glyph** (drawn *before* `cell_text` with arrival-aware inversion — zero premature flash) |
+| **Block cursor text readability** | Crisp inverted glyph | **Obscures/blots out character underneath** (post-process runs after text rasterization) | **Per-pixel SDF inverted glyph** (drawn *before* `cell_text`, live SDF inversion per fragment — crisp even on ligatures and mid-glide) |
 | **Fast key-hold / rapid typing** | Discrete steps | Resets animation timer `t = 0` on every keystroke (< 60ms repeats micro-stutter) | Never resets mid-flight; auto-boosts stiffness (`1.55x`) on rapid keystrokes (< 95ms) |
 | **Modal shape morphing (`block ↔ bar`, ASCII ↔ CJK)** | Instant switch | Linearly mixes rect over already-rendered text | Smooth 4D `(x, y, w, h)` + RGBA morphing; stays behind text while shrinking `block → bar` |
 | **Idle GPU / battery usage** | **0%** | **Continuous 60–120fps full-screen shader redraws** while `custom-shader-animation = true` | **0% idle CPU & GPU** — stops `CVDisplayLink` the exact frame error drops `<= 0.25px` |
@@ -48,8 +48,8 @@ cursor-corner-radius = 1.5
 2. **Physics Engine (`src/renderer/smooth_cursor.zig`)** — Standalone, unit-tested 4D exponential damper tracking `(x, y, w, h)` and RGBA color with:
    - Frame-rate-independent `alpha = 1 - exp(-lambda * dt)` (automatically matches 60Hz, 120Hz ProMotion, or 144Hz+ displays via `CVDisplayLink`);
    - Rapid-keystroke stiffness boost (`< 95ms` interval → `1.55x`) without resetting in-flight position;
-   - Clean snapping on first frame, window resize, font zoom, visibility/focus changes, and state preservation across blink-off;
-   - Arrival-aware block-cursor inversion (`invert_target_cell`) to eliminate early-inversion flicker during long jumps.
+   - Clean snapping on first frame, window resize, font zoom, visibility/focus changes, viewport scroll anchoring (`shiftY`), and state preservation/resume across blink-off or `DECTCEM` hide/show;
+   - Per-pixel analytical SDF block-cursor text inversion directly in `cell_text_fragment` (Metal & OpenGL) for ligature-accurate, zero-flicker inversion even mid-glide.
 3. **First-Class Analytical SDF GPU Pipeline (`src/renderer/shaders/shaders.metal`, `src/renderer/metal/shaders.zig`, plus OpenGL GLSL parity in `src/renderer/shaders/glsl/cursor.{v,f}.glsl`)**:
    - Dedicated `cursor` pipeline rendering 1 quad (or 2 when optional trail is enabled) per frame with sub-pixel analytical rounded-box SDF anti-aliasing;
    - Supports `.block`, `.bar`, `.underline`, and `.block_hollow` natively (while `.lock` password cursor cleanly falls back to the font atlas);
@@ -62,7 +62,7 @@ cursor-corner-radius = 1.5
 
 ```sh
 # Run smooth cursor physics unit tests
-zig build test -Dtest-filter=SmoothCursor
+zig build test -Dtest-filter=smooth_cursor
 
 # Build native ReleaseFast macOS app bundle -> zig-out/Ghostty.app
 zig build -Doptimize=ReleaseFast -Dxcframework-target=native -Dstrip=true

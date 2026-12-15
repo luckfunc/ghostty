@@ -6,8 +6,10 @@ layout(binding = 1) uniform sampler2DRect atlas_color;
 in CellTextVertexOut {
     flat uint atlas;
     flat vec4 color;
+    flat vec4 cursor_color;
     flat vec4 bg_color;
     vec2 tex_coord;
+    vec2 grid_pixel;
 } in_data;
 
 // Values `atlas` can take.
@@ -27,6 +29,17 @@ void main() {
         {
             // Our input color is always linear.
             vec4 color = in_data.color;
+
+            // Per-pixel analytical SDF text inversion under the live smooth block
+            // cursor, giving crisp sub-pixel inversion on ligatures and during glide.
+            if (smooth_cursor_rect.z > 0.0 && smooth_cursor_rect.w > 0.0) {
+                vec2 hs = smooth_cursor_rect.zw * 0.5;
+                vec2 center = smooth_cursor_rect.xy + hs;
+                float radius = clamp(smooth_cursor_corner_radius, 0.0, min(hs.x, hs.y));
+                float dist = sdf_rounded_box(in_data.grid_pixel - center, hs, radius);
+                float cursor_cov = 1.0 - smoothstep(-0.5, 0.5, dist);
+                color = mix(color, in_data.cursor_color, cursor_cov);
+            }
 
             // If we're not doing linear blending, then we need to
             // re-apply the gamma encoding to our color manually.

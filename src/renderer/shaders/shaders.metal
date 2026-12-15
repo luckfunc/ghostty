@@ -24,7 +24,14 @@ struct Uniforms {
   bool use_display_p3;
   bool use_linear_blending;
   bool use_linear_correction;
+  float4 smooth_cursor_rect;
+  float smooth_cursor_corner_radius;
 };
+
+static inline float sdf_rounded_box(float2 p, float2 b, float r) {
+  float2 q = abs(p) - b + r;
+  return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
 
 //-------------------------------------------------------------------
 // Color Functions
@@ -549,8 +556,10 @@ struct CellTextVertexOut {
   float4 position [[position]];
   uint8_t atlas [[flat]];
   float4 color [[flat]];
+  float4 cursor_color [[flat]];
   float4 bg_color [[flat]];
   float2 tex_coord;
+  float2 grid_pixel;
 };
 
 vertex CellTextVertexOut cell_text_vertex(
@@ -619,6 +628,7 @@ vertex CellTextVertexOut cell_text_vertex(
   cell_pos = cell_pos + size * corner + offset;
   out.position =
       uniforms.projection_matrix * float4(cell_pos.x, cell_pos.y, 0.0f, 1.0f);
+  out.grid_pixel = cell_pos;
 
   // Calculate the texture coordinate in pixels. This is NOT normalized
   // (between 0.0 and 1.0), and does not need to be, since the texture will
@@ -655,6 +665,15 @@ vertex CellTextVertexOut cell_text_vertex(
     out.color = contrasted_color(uniforms.min_contrast, out.color, out.bg_color);
   }
 
+  float4 cursor_text_color = load_color(
+    uniforms.cursor_color,
+    uniforms.use_display_p3,
+    true
+  );
+  out.cursor_color = (in.bools & IS_CURSOR_GLYPH) == 0
+    ? cursor_text_color
+    : out.color;
+
   // Check if current position is under cursor (including wide cursor)
   bool is_cursor_pos = (
       in.grid_pos.x == uniforms.cursor_pos.x ||
@@ -665,11 +684,7 @@ vertex CellTextVertexOut cell_text_vertex(
   // If this cell is the cursor cell, but we're not processing
   // the cursor glyph itself, then we need to change the color.
   if ((in.bools & IS_CURSOR_GLYPH) == 0 && is_cursor_pos) {
-    out.color = load_color(
-      uniforms.cursor_color,
-      uniforms.use_display_p3,
-      true
-    );
+    out.color = cursor_text_color;
   }
 
   return out;
@@ -692,6 +707,17 @@ fragment float4 cell_text_fragment(
     case ATLAS_GRAYSCALE: {
       // Our input color is always linear.
       float4 color = in.color;
+
+      // Per-pixel analytical SDF text inversion under the live smooth block
+      // cursor, giving crisp sub-pixel inversion on ligatures and during glide.
+      if (uniforms.smooth_cursor_rect.z > 0.0f && uniforms.smooth_cursor_rect.w > 0.0f) {
+        float2 hs = uniforms.smooth_cursor_rect.zw * 0.5f;
+        float2 center = uniforms.smooth_cursor_rect.xy + hs;
+        float radius = clamp(uniforms.smooth_cursor_corner_radius, 0.0f, min(hs.x, hs.y));
+        float dist = sdf_rounded_box(in.grid_pixel - center, hs, radius);
+        float cursor_cov = 1.0f - smoothstep(-0.5f, 0.5f, dist);
+        color = mix(color, in.cursor_color, cursor_cov);
+      }
 
       // If we're not doing linear blending, then we need to
       // re-apply the gamma encoding to our color manually.
@@ -871,11 +897,6 @@ struct CursorVertexOut {
   float4 params [[flat]];
   float4 color [[flat]];
 };
-
-static inline float sdf_rounded_box(float2 p, float2 b, float r) {
-  float2 q = abs(p) - b + r;
-  return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
-}
 
 vertex CursorVertexOut cursor_vertex(
   uint vid [[vertex_id]],

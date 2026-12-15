@@ -204,6 +204,14 @@ pub const Uniforms = extern struct {
     /// Various booleans, in a packed struct for space efficiency.
     bools: Bools align(4),
 
+    /// Live animated block cursor rectangle in grid-pixel space (x, y, w, h)
+    /// for per-pixel analytical SDF text inversion. Zero width/height disables
+    /// per-pixel inversion and falls back to whole-cell `cursor_pos`.
+    smooth_cursor_rect: [4]f32 align(16) = .{ 0, 0, 0, 0 },
+
+    /// Analytical SDF corner radius in pixels matching `smooth_cursor_rect`.
+    smooth_cursor_corner_radius: f32 align(4) = 0,
+
     const Bools = packed struct(u32) {
         /// Whether the cursor is 2 cells wide.
         cursor_wide: bool,

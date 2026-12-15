@@ -23,6 +23,8 @@ layout(binding = 1, std140) uniform Globals {
     uniform uint cursor_color_packed_4u8;
     uniform uint bg_color_packed_4u8;
     uniform uint bools;
+    uniform vec4 smooth_cursor_rect;
+    uniform float smooth_cursor_corner_radius;
 };
 
 // Bools
@@ -151,6 +153,11 @@ vec4 load_color(
     color.rgb *= color.a;
 
     return color;
+}
+
+float sdf_rounded_box(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
 //----------------------------------------------------------------------------//
